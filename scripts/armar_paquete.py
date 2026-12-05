@@ -220,7 +220,8 @@ def revisar_69b(ruta: Path, *, minimo_filas: int = 5000) -> int:
 
 
 def revisar_catalogos(ruta_db: Path) -> None:
-    con = sqlite3.connect(f"file:{Path(ruta_db).resolve().as_posix()}?mode=ro", uri=True)
+    ruta_uri = Path(ruta_db).resolve().as_posix().replace("%", "%25").replace("#", "%23").replace("?", "%3F")
+    con = sqlite3.connect(f"file:{ruta_uri}?mode=ro", uri=True)
     try:
         if str(con.execute("PRAGMA quick_check").fetchone()[0]).lower() != "ok":
             raise ErrorPublicador("catalogs.db no pasa quick_check")
@@ -242,6 +243,9 @@ def revisar_certificados(carpeta: Path, *, minimo: int = 300) -> int:
         raise ErrorPublicador(f"Certificados con nombre inesperado: {malos[:5]}")
     if len(cers) < minimo:
         raise ErrorPublicador(f"Muy pocos certificados: {len(cers)} (< {minimo})")
+    # Auditoría 2026-12-05 (A-2): sin las raíces del SAT el Visor no puede validar la cadena.
+    if not any((Path(carpeta) / "raices_sat").glob("*.cer")):
+        raise ErrorPublicador("Faltan los certificados raíz del SAT (certificados_sat/raices_sat)")
     return len(cers)
 
 
@@ -285,6 +289,40 @@ def armar_catalogos(salida: Path, tmp: Path) -> tuple[Artefacto, dict]:
     return Artefacto("catalogos.zip", "catalogos_zip", "catalogos"), {"catalogos": tag}
 
 
+def extraer_esquemas(datos: bytes, carpeta: Path, *, max_bytes: int = 300 * MB) -> None:
+    """Saca ``resources/`` y ``LICENSE`` del zip de GitHub, sin enlaces simbólicos y con tope de tamaño."""
+    total = 0
+    with zipfile.ZipFile(io.BytesIO(datos)) as zf:
+        for info in zf.infolist():
+            partes = info.filename.replace("\\", "/").split("/")
+            if len(partes) < 2 or info.is_dir() or ".." in partes or any(":" in p for p in partes):
+                continue
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                continue  # enlace simbólico
+            rel = partes[1:]
+            if not (rel[0] == "resources" or rel == ["LICENSE"]):
+                continue
+            total += info.file_size
+            if total > max_bytes:
+                raise ErrorPublicador("El zip de esquemas descomprimido pasa del tamaño permitido")
+            dst = Path(carpeta).joinpath(*rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            contenido = zf.read(info)
+            if len(contenido) != info.file_size:
+                raise ErrorPublicador(f"Tamaño inesperado en {info.filename}")
+            dst.write_bytes(contenido)
+
+
+def version_siguiente(ahora: datetime.datetime, previo: Optional[dict]) -> int:
+    """Versión por minuto, pero siempre mayor que la publicada (re-ejecución en el mismo minuto)."""
+    v = int(ahora.strftime("%Y%m%d%H%M"))
+    try:
+        anterior = int((previo or {}).get("version_monotonica") or 0)
+    except (TypeError, ValueError):
+        anterior = 0
+    return max(v, anterior + 1)
+
+
 def armar_esquemas(salida: Path, tmp: Path) -> tuple[Artefacto, dict]:
     commit = _api_github(f"repos/{REPO_ESQUEMAS}/commits/{RAMA_ESQUEMAS}")
     sha = str(commit.get("sha") or "")
@@ -293,16 +331,7 @@ def armar_esquemas(salida: Path, tmp: Path) -> tuple[Artefacto, dict]:
     datos = descargar(f"https://codeload.github.com/{REPO_ESQUEMAS}/zip/{sha}", 200 * MB)
     carpeta = tmp / "resources-sat-xml"
     carpeta.mkdir()
-    with zipfile.ZipFile(io.BytesIO(datos)) as zf:
-        for info in zf.infolist():
-            partes = info.filename.replace("\\", "/").split("/")
-            if len(partes) < 2 or info.is_dir() or ".." in partes or any(":" in p for p in partes):
-                continue
-            rel = partes[1:]
-            if rel[0] == "resources" or rel == ["LICENSE"]:
-                dst = carpeta.joinpath(*rel)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(zf.read(info))
+    extraer_esquemas(datos, carpeta)
     revisar_esquemas(carpeta)
     zip_determinista(carpeta, salida / "resources-sat-xml.zip")
     return Artefacto("resources-sat-xml.zip", "esquemas_zip", "resources-sat-xml"), {"esquemas_commit": sha}
@@ -358,12 +387,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             art, info = paso()
             artefactos.append(art)
             fuentes.update(info)
+    previo = _manifiesto_previo(args.previo_url)
     m_path, _ = escribir_manifiesto(
-        salida, artefactos, version=int(ahora.strftime("%Y%m%d%H%M")), fecha=ahora.date().isoformat(),
+        salida, artefactos, version=version_siguiente(ahora, previo), fecha=ahora.date().isoformat(),
         llave_privada_b64=llave, fuentes=fuentes,
     )
     nuevo = json.loads(m_path.read_text(encoding="utf-8"))
-    cambios = hay_cambios(nuevo, _manifiesto_previo(args.previo_url))
+    cambios = hay_cambios(nuevo, previo)
     _salida_github(cambios=str(cambios).lower(), version=nuevo["version_monotonica"])
     print(json.dumps({"cambios": cambios, "version": nuevo["version_monotonica"], "fuentes": fuentes}, ensure_ascii=False))
     return 0
