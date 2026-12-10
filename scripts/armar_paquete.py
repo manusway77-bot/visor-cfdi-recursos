@@ -237,14 +237,17 @@ def revisar_catalogos(ruta_db: Path) -> None:
 
 
 def revisar_certificados(carpeta: Path, *, minimo: int = 300) -> int:
-    cers = [p for p in Path(carpeta).glob("*.cer")] if Path(carpeta).is_dir() else []
+    # T-113: sin distinguir mayúsculas, igual que zip_determinista() (Linux en GitHub Actions).
+    cers = [p for p in Path(carpeta).iterdir() if p.is_file() and p.suffix.lower() == ".cer"] \
+        if Path(carpeta).is_dir() else []
     malos = [p.name for p in cers if not _RE_SERIE.fullmatch(p.stem)]
     if malos:
         raise ErrorPublicador(f"Certificados con nombre inesperado: {malos[:5]}")
     if len(cers) < minimo:
         raise ErrorPublicador(f"Muy pocos certificados: {len(cers)} (< {minimo})")
     # Auditoría 2026-12-05 (A-2): sin las raíces del SAT el Visor no puede validar la cadena.
-    if not any((Path(carpeta) / "raices_sat").glob("*.cer")):
+    raices = Path(carpeta) / "raices_sat"
+    if not (raices.is_dir() and any(p.is_file() and p.suffix.lower() == ".cer" for p in raices.iterdir())):
         raise ErrorPublicador("Faltan los certificados raíz del SAT (certificados_sat/raices_sat)")
     return len(cers)
 
