@@ -68,6 +68,17 @@ _HOSTS_ESQUEMAS = ("www.sat.gob.mx",)
 # S-3: caída máxima permitida contra el paquete anterior (fracción que debe conservarse).
 _MINIMO_CONTRA_PREVIO = {"lista_69b_filas": 0.8, "certificados": 0.9, "catalogos_filas": 0.8}
 MB = 1024 * 1024
+# S-74: vigencia del manifiesto. Si en 120 días no se publica nada nuevo, el Actualizador lo rechaza y avisa
+# (alguien podría estar sirviendo un paquete viejo). Igual que DIAS_AVISO_CONGELAMIENTO del Actualizador.
+DIAS_VIGENCIA_MANIFIESTO = 120
+# S-77: llaves públicas con las que se comprueba el manifiesto publicado antes (las mismas que trae el
+# Actualizador en actualizador/fuentes.py; una prueba lo verifica).
+_LLAVES_PUBLICAS_B64 = ("0MDmyWKdC4Y3k31XRwUFhty/S8qMeAiC1EfaNOrgiwE=", "SFGPdAhsljTt5l9SpI5GsdVmRU+QB4awoMpUuN4QEAo=")
+MAX_ARCHIVOS_ESQUEMAS = 5000  # S-76
+
+
+def llaves_publicas() -> list[bytes]:
+    return [base64.b64decode(k) for k in _LLAVES_PUBLICAS_B64]
 
 
 class ErrorPublicador(Exception):
@@ -131,8 +142,8 @@ def zip_determinista(origen: Path, destino: Path, *, extensiones: Optional[set[s
     archivos = []
     for p in origen.rglob("*"):
         rel = p.relative_to(origen)
-        if any(parte.startswith(".") for parte in rel.parts) or not p.is_file():
-            continue
+        if any(parte.startswith(".") for parte in rel.parts) or p.is_symlink() or not p.is_file():
+            continue  # S-112: un enlace simbólico podría meter al paquete un archivo de otra parte
         if extensiones is not None and p.suffix.lower() not in extensiones:
             continue
         archivos.append((rel.as_posix(), p))
@@ -208,10 +219,12 @@ def escribir_manifiesto_sin_firma(
             "sha256": _sha256(ruta),
             "bytes": ruta.stat().st_size,
         })
+    expira = datetime.date.fromisoformat(str(fecha)[:10]) + datetime.timedelta(days=DIAS_VIGENCIA_MANIFIESTO)
     manifiesto = {
         "esquema": "visor-cfdi-recursos-v1",
         "version_monotonica": int(version),
         "fecha_emision": fecha,
+        "expira_el": expira.isoformat(),  # S-74
         "fuentes": fuentes or {},
         "artefactos": lista,
     }
@@ -301,8 +314,14 @@ def revisar_catalogos(ruta_db: Path) -> int:
     ruta_uri = Path(ruta_db).resolve().as_posix().replace("%", "%25").replace("#", "%23").replace("?", "%3F")
     con = sqlite3.connect(f"file:{ruta_uri}?mode=ro", uri=True)
     try:
-        if str(con.execute("PRAGMA quick_check").fetchone()[0]).lower() != "ok":
-            raise ErrorPublicador("catalogs.db no pasa quick_check")
+        # S-25: sin confiar en el esquema; integrity_check completo; solo tablas e índices.
+        for pragma in ("PRAGMA trusted_schema = OFF", "PRAGMA query_only = ON", "PRAGMA cell_size_check = ON"):
+            con.execute(pragma)
+        if str(con.execute("PRAGMA integrity_check").fetchone()[0]).lower() != "ok":
+            raise ErrorPublicador("catalogs.db no pasa integrity_check")
+        for tipo, nombre, sql in con.execute("SELECT type, name, sql FROM sqlite_master").fetchall():
+            if tipo not in ("table", "index") or "virtual" in " ".join(str(sql or "").lower().split()[:3]):
+                raise ErrorPublicador(f"catalogs.db trae un objeto no permitido: {tipo} {nombre}")
         total = 0
         for t in _TABLAS_CRITICAS:
             try:
@@ -434,10 +453,14 @@ def armar_catalogos(salida: Path, tmp: Path) -> tuple[Artefacto, dict]:
     return Artefacto("catalogos.zip", "catalogos_zip", "catalogos"), {"catalogos": tag, "catalogos_filas": filas}
 
 
-def extraer_esquemas(datos: bytes, carpeta: Path, *, max_bytes: int = 300 * MB) -> None:
+def extraer_esquemas(datos: bytes, carpeta: Path, *, max_bytes: int = 300 * MB,
+                     max_archivos: int = MAX_ARCHIVOS_ESQUEMAS) -> None:
     """Saca ``resources/`` y ``LICENSE`` del zip de GitHub, sin enlaces simbólicos y con tope de tamaño."""
     total = 0
+    base = Path(carpeta).resolve()
     with zipfile.ZipFile(io.BytesIO(datos)) as zf:
+        if len(zf.infolist()) > max_archivos:  # S-76
+            raise ErrorPublicador(f"El zip de esquemas trae demasiados archivos ({len(zf.infolist())})")
         for info in zf.infolist():
             partes = info.filename.replace("\\", "/").split("/")
             if len(partes) < 2 or info.is_dir() or ".." in partes or any(":" in p for p in partes):
@@ -451,11 +474,19 @@ def extraer_esquemas(datos: bytes, carpeta: Path, *, max_bytes: int = 300 * MB) 
             if total > max_bytes:
                 raise ErrorPublicador("El zip de esquemas descomprimido pasa del tamaño permitido")
             dst = Path(carpeta).joinpath(*rel)
+            if not dst.resolve().is_relative_to(base):
+                raise ErrorPublicador(f"Ruta fuera de la carpeta en el zip de esquemas: {info.filename}")
             dst.parent.mkdir(parents=True, exist_ok=True)
-            contenido = zf.read(info)
-            if len(contenido) != info.file_size:
+            # S-76: lectura por bloques; se corta en cuanto pasa de lo anunciado (sin cargar todo en memoria).
+            leidos = 0
+            with zf.open(info) as src, open(dst, "wb") as out:
+                while bloque := src.read(MB):
+                    leidos += len(bloque)
+                    if leidos > info.file_size:
+                        raise ErrorPublicador(f"Tamaño inesperado en {info.filename}")
+                    out.write(bloque)
+            if leidos != info.file_size:
                 raise ErrorPublicador(f"Tamaño inesperado en {info.filename}")
-            dst.write_bytes(contenido)
 
 
 def version_siguiente(ahora: datetime.datetime, previo: Optional[dict]) -> int:
@@ -465,6 +496,9 @@ def version_siguiente(ahora: datetime.datetime, previo: Optional[dict]) -> int:
         anterior = int((previo or {}).get("version_monotonica") or 0)
     except (TypeError, ValueError):
         anterior = 0
+    tope = int((ahora + datetime.timedelta(days=2)).strftime("%Y%m%d%H%M"))
+    if anterior > tope:  # S-77: una versión «del futuro» dejaría al Actualizador sin poder avanzar
+        raise ErrorPublicador(f"La versión publicada ({anterior}) es posterior a hoy; revise el release")
     return max(v, anterior + 1)
 
 
@@ -488,13 +522,34 @@ def armar_certificados(salida: Path, carpeta_certs: Path) -> tuple[Artefacto, di
     return Artefacto("certificados_sat.zip", "certificados_zip", "certificados_sat"), {"certificados": n}
 
 
-def _manifiesto_previo(url: str) -> Optional[dict]:
+def _manifiesto_previo(url: str, *, llaves: Optional[list] = None) -> Optional[dict]:
+    """S-77: el manifiesto publicado solo se usa si su firma Ed25519 es válida (decide versión y caídas)."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
     try:
-        return json.loads(descargar(url, 256 * 1024))
+        m_bytes = descargar(url, 256 * 1024)
+        firma_txt = descargar(url + ".sig", 4096)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
         raise
+    try:
+        firma = base64.b64decode(firma_txt.strip(), validate=True)
+    except ValueError as exc:
+        raise ErrorPublicador("La firma del manifiesto publicado es ilegible") from exc
+    for pub in (llaves if llaves is not None else llaves_publicas()):
+        try:
+            ed25519.Ed25519PublicKey.from_public_bytes(pub).verify(firma, m_bytes)
+            break
+        except (InvalidSignature, ValueError):
+            continue
+    else:
+        raise ErrorPublicador("El manifiesto publicado no tiene una firma válida; no se usa como referencia")
+    datos = json.loads(m_bytes)
+    if not isinstance(datos, dict):
+        raise ErrorPublicador("El manifiesto publicado no es un objeto JSON")
+    return datos
 
 
 def _salida_github(**valores) -> None:
