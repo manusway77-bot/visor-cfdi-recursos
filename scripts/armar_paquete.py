@@ -11,9 +11,11 @@ Fuentes:
 - Certificados de timbrado: carpeta ``certificados_sat`` del propio repo, que Manuel actualiza a mano
   porque la lista del portal del SAT tiene captcha.
 
-Uso:
-  python armar_paquete.py --certificados certificados_sat --salida salida
-La llave privada se lee de la variable de entorno FIRMA_RECURSOS_ED25519 (base64 de 32 bytes).
+Uso (auditoría de seguridad S-3: armar y firmar son pasos separados; la firma la aprueba Manuel):
+  python armar_paquete.py --certificados certificados_sat --salida salida --sin-firma
+  python armar_paquete.py --firmar salida
+Sin opciones arma y firma de una vez (uso local). La llave privada se lee de la variable de entorno
+FIRMA_RECURSOS_ED25519 (base64 de 32 bytes) y solo la necesita el paso de firmar.
 """
 
 from __future__ import annotations
@@ -58,6 +60,13 @@ _HOSTS_PERMITIDOS = (
 _FECHA_ZIP = (1980, 1, 1, 0, 0, 0)
 _TABLAS_CRITICAS = ("cfdi_40_formas_pago", "cfdi_40_usos_cfdi", "cfdi_40_regimenes_fiscales", "ret_20_claves_retencion")
 _RE_SERIE = re.compile(r"^\d{20}$")
+# S-3: mismo formato que acepta el Actualizador (importar_local._RE_VERSION_CATALOGOS).
+_RE_VERSION_CATALOGOS = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{8}$")
+# S-3: solo esto puede ir en el paquete de esquemas (antes entraba cualquier archivo de resources/).
+_EXTENSIONES_ESQUEMAS = (".xsd", ".xslt", ".xsl")
+_HOSTS_ESQUEMAS = ("www.sat.gob.mx",)
+# S-3: caída máxima permitida contra el paquete anterior (fracción que debe conservarse).
+_MINIMO_CONTRA_PREVIO = {"lista_69b_filas": 0.8, "certificados": 0.9, "catalogos_filas": 0.8}
 MB = 1024 * 1024
 
 
@@ -168,7 +177,24 @@ def escribir_manifiesto(
     fuentes: Optional[dict] = None,
 ) -> tuple[Path, Path]:
     """Escribe ``manifest.json`` (serialización canónica) y ``manifest.json.sig`` (Ed25519, base64)."""
-    llave = _llave_privada(llave_privada_b64)
+    _llave_privada(llave_privada_b64)  # falla antes de escribir nada si la llave no sirve
+    m_path = escribir_manifiesto_sin_firma(salida, artefactos, version=version, fecha=fecha, fuentes=fuentes)
+    return m_path, firmar_paquete(salida, llave_privada_b64)
+
+
+def _bytes_canonicos(manifiesto: dict) -> bytes:
+    return json.dumps(manifiesto, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def escribir_manifiesto_sin_firma(
+    salida: Path,
+    artefactos: list[Artefacto],
+    *,
+    version: int,
+    fecha: str,
+    fuentes: Optional[dict] = None,
+) -> Path:
+    """S-3: ``manifest.json`` sin firma; lo firma después ``firmar_paquete`` con aprobación de Manuel."""
     salida = Path(salida)
     lista = []
     for a in artefactos:
@@ -189,12 +215,64 @@ def escribir_manifiesto(
         "fuentes": fuentes or {},
         "artefactos": lista,
     }
-    m_bytes = json.dumps(manifiesto, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    firma = base64.b64encode(llave.sign(m_bytes)).decode("ascii")
-    m_path, s_path = salida / "manifest.json", salida / "manifest.json.sig"
-    m_path.write_bytes(m_bytes)
-    s_path.write_text(firma, encoding="ascii")
-    return m_path, s_path
+    m_path = salida / "manifest.json"
+    m_path.write_bytes(_bytes_canonicos(manifiesto))
+    (salida / "manifest.json.sig").unlink(missing_ok=True)
+    return m_path
+
+
+def firmar_paquete(salida: Path, llave_privada_b64: str) -> Path:
+    """S-3: firma un paquete ya armado tras comprobar que cada archivo es el del manifiesto.
+
+    Corre en un trabajo aparte de GitHub Actions que pide la aprobación de Manuel; el trabajo que
+    baja de terceros nunca ve la llave.
+    """
+    llave = _llave_privada(llave_privada_b64)
+    salida = Path(salida)
+    m_path = salida / "manifest.json"
+    try:
+        m_bytes = m_path.read_bytes()
+        manifiesto = json.loads(m_bytes)
+    except (OSError, ValueError) as exc:
+        raise ErrorPublicador("No hay un manifest.json legible para firmar") from exc
+    if not isinstance(manifiesto, dict) or manifiesto.get("esquema") != "visor-cfdi-recursos-v1":
+        raise ErrorPublicador("manifest.json con esquema inesperado")
+    if _bytes_canonicos(manifiesto) != m_bytes:
+        raise ErrorPublicador("manifest.json no está en forma canónica")
+    esperados = {"manifest.json", "manifest.json.sig"}
+    for a in manifiesto.get("artefactos") or []:
+        nombre = str(a.get("archivo") or "")
+        ruta = salida / nombre
+        if "/" in nombre or "\\" in nombre or not ruta.is_file():
+            raise ErrorPublicador(f"Falta el artefacto {nombre!r}")
+        if _sha256(ruta) != a.get("sha256") or ruta.stat().st_size != a.get("bytes"):
+            raise ErrorPublicador(f"El artefacto {nombre} no coincide con el manifiesto")
+        esperados.add(nombre)
+    sobran = sorted(p.name for p in salida.iterdir() if p.name not in esperados)
+    if sobran:
+        raise ErrorPublicador(f"Archivos que no están en el manifiesto: {sobran[:5]}")
+    s_path = salida / "manifest.json.sig"
+    s_path.write_text(base64.b64encode(llave.sign(m_bytes)).decode("ascii"), encoding="ascii")
+    return s_path
+
+
+def resumen_cambios(nuevo: dict, previo: Optional[dict]) -> str:
+    """S-3: texto corto para que Manuel decida si aprueba la firma."""
+    lineas = [f"## Paquete de recursos {nuevo.get('version_monotonica', '')}", ""]
+    ant = {a.get("archivo"): a.get("sha256") for a in (previo or {}).get("artefactos", []) if isinstance(a, dict)}
+    cambiaron = [a.get("archivo") for a in nuevo.get("artefactos", [])
+                 if isinstance(a, dict) and ant.get(a.get("archivo")) != a.get("sha256")]
+    iguales = [a.get("archivo") for a in nuevo.get("artefactos", [])
+               if isinstance(a, dict) and a.get("archivo") not in cambiaron]
+    lineas.append("Cambiaron: " + (", ".join(cambiaron) if cambiaron else "nada"))
+    if iguales:
+        lineas.append("Sin cambios: " + ", ".join(iguales))
+    lineas += ["", "| Dato | Anterior | Nuevo |", "|---|---|---|"]
+    f_ant = (previo or {}).get("fuentes") or {}
+    f_new = nuevo.get("fuentes") or {}
+    for clave in sorted(set(f_ant) | set(f_new)):
+        lineas.append(f"| {clave} | {f_ant.get(clave, '—')} | {f_new.get(clave, '—')} |")
+    return "\n".join(lineas) + "\n"
 
 
 def hay_cambios(nuevo: dict, previo: Optional[dict]) -> bool:
@@ -219,12 +297,13 @@ def revisar_69b(ruta: Path, *, minimo_filas: int = 5000) -> int:
     return filas
 
 
-def revisar_catalogos(ruta_db: Path) -> None:
+def revisar_catalogos(ruta_db: Path) -> int:
     ruta_uri = Path(ruta_db).resolve().as_posix().replace("%", "%25").replace("#", "%23").replace("?", "%3F")
     con = sqlite3.connect(f"file:{ruta_uri}?mode=ro", uri=True)
     try:
         if str(con.execute("PRAGMA quick_check").fetchone()[0]).lower() != "ok":
             raise ErrorPublicador("catalogs.db no pasa quick_check")
+        total = 0
         for t in _TABLAS_CRITICAS:
             try:
                 n = con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
@@ -232,6 +311,8 @@ def revisar_catalogos(ruta_db: Path) -> None:
                 raise ErrorPublicador(f"Falta la tabla {t} en catalogs.db") from exc
             if not n:
                 raise ErrorPublicador(f"Tabla {t} vacía en catalogs.db")
+            total += int(n)
+        return total
     finally:
         con.close()
 
@@ -253,10 +334,70 @@ def revisar_certificados(carpeta: Path, *, minimo: int = 300) -> int:
 
 
 def revisar_esquemas(carpeta: Path) -> int:
-    hojas = [p for p in (Path(carpeta) / "resources").rglob("*") if p.suffix.lower() in (".xsd", ".xslt", ".xsl")]
+    hojas = [p for p in (Path(carpeta) / "resources").rglob("*") if p.suffix.lower() in _EXTENSIONES_ESQUEMAS]
     if not any(p.suffix.lower() in (".xslt", ".xsl") for p in hojas):
         raise ErrorPublicador("El paquete de esquemas no trae hojas XSLT")
+    revisar_contenido_esquemas(carpeta)
     return len(hojas)
+
+
+_RE_REFERENCIA = re.compile(
+    r"<\s*(?:xsl|xs|xsd):(?:include|import|redefine)\b[^>]*?\b(?:href|schemaLocation)\s*=\s*([\"'])(.*?)\1",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_PELIGROSO_XSLT = re.compile(r"document\s*\(|<!DOCTYPE|<\s*[\w.-]*:?script\b", re.IGNORECASE)
+_RE_ENTIDAD_EXTERNA = re.compile(r"<!ENTITY[^>]*\b(?:SYSTEM|PUBLIC)\b", re.IGNORECASE)
+
+
+def revisar_contenido_esquemas(carpeta: Path) -> None:
+    """S-3: las hojas XSLT deciden la cadena original con que se verifican los sellos.
+
+    Se rechaza lo que pueda leer otros archivos o la red (document(), DOCTYPE, entidades externas,
+    scripts) y los include/import que apunten fuera de resources/ o a un host que no sea el del SAT.
+    """
+    raiz = (Path(carpeta) / "resources").resolve()
+    for archivo in sorted(raiz.rglob("*")):
+        if not archivo.is_file() or archivo.suffix.lower() not in _EXTENSIONES_ESQUEMAS:
+            continue
+        texto = archivo.read_bytes().decode("utf-8", errors="replace")
+        rel = archivo.relative_to(raiz).as_posix()
+        if _RE_ENTIDAD_EXTERNA.search(texto):
+            raise ErrorPublicador(f"Entidad externa en {rel}")
+        if archivo.suffix.lower() != ".xsd" and _RE_PELIGROSO_XSLT.search(texto):
+            raise ErrorPublicador(f"Hoja XSLT con document(), DOCTYPE o script: {rel}")
+        for _, ref in _RE_REFERENCIA.findall(texto):
+            ref = ref.strip()
+            if ref.lower().startswith(("http://", "https://")):
+                host = urllib.parse.urlsplit(ref).hostname or ""
+                if host.lower() not in _HOSTS_ESQUEMAS:
+                    raise ErrorPublicador(f"{rel} incluye un archivo de otro sitio: {host}")
+                continue
+            if ":" in ref or "\\" in ref or ref.startswith("/"):
+                raise ErrorPublicador(f"{rel} incluye una ruta no relativa: {ref!r}")
+            destino = (archivo.parent / ref).resolve()
+            if not destino.is_relative_to(raiz):
+                raise ErrorPublicador(f"{rel} incluye un archivo fuera de resources/: {ref!r}")
+
+
+def validar_tag_catalogos(tag: str) -> str:
+    """S-3: el tag del API de GitHub se escribe en catalogs_version.txt; debe tener el formato esperado."""
+    version = str(tag or "").strip()
+    version = version[1:] if version[:1] in ("v", "V") else version
+    if not _RE_VERSION_CATALOGOS.fullmatch(version):
+        raise ErrorPublicador(f"Versión de catálogos inesperada: {str(tag)[:40]!r}")
+    return version
+
+
+def revisar_caidas(fuentes: dict, previas: Optional[dict]) -> None:
+    """S-3: frena si la 69-B, los certificados o los catálogos traen muchas menos filas que el paquete anterior."""
+    for clave, minimo in _MINIMO_CONTRA_PREVIO.items():
+        try:
+            antes = int((previas or {}).get(clave) or 0)
+            ahora = int(fuentes.get(clave) or 0)
+        except (TypeError, ValueError):
+            continue
+        if antes and clave in fuentes and ahora < antes * minimo:
+            raise ErrorPublicador(f"{clave} bajó de {antes} a {ahora}: se revisa a mano antes de publicar")
 
 
 # ---------------------------------------------------------------- piezas
@@ -272,6 +413,7 @@ def armar_69b(salida: Path) -> tuple[Artefacto, dict]:
 def armar_catalogos(salida: Path, tmp: Path) -> tuple[Artefacto, dict]:
     rel = _api_github(f"repos/{REPO_CATALOGOS}/releases/latest")
     tag = str(rel.get("tag_name") or "")
+    version_cat = validar_tag_catalogos(tag)  # S-3
     asset = next((a for a in rel.get("assets", []) if a.get("name") == "catalogs.db.bz2"), None)
     if not tag or asset is None:
         raise ErrorPublicador("La última publicación de catálogos no trae catalogs.db.bz2")
@@ -286,10 +428,10 @@ def armar_catalogos(salida: Path, tmp: Path) -> tuple[Artefacto, dict]:
             if total > 800 * MB:
                 raise ErrorPublicador("catalogs.db descomprimido demasiado grande")
             dst.write(bloque)
-    revisar_catalogos(db)
-    (carpeta / "catalogs_version.txt").write_text(tag.lstrip("vV"), encoding="utf-8")
+    filas = revisar_catalogos(db)
+    (carpeta / "catalogs_version.txt").write_text(version_cat, encoding="utf-8")
     zip_determinista(carpeta, salida / "catalogos.zip")
-    return Artefacto("catalogos.zip", "catalogos_zip", "catalogos"), {"catalogos": tag}
+    return Artefacto("catalogos.zip", "catalogos_zip", "catalogos"), {"catalogos": tag, "catalogos_filas": filas}
 
 
 def extraer_esquemas(datos: bytes, carpeta: Path, *, max_bytes: int = 300 * MB) -> None:
@@ -303,8 +445,8 @@ def extraer_esquemas(datos: bytes, carpeta: Path, *, max_bytes: int = 300 * MB) 
             if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                 continue  # enlace simbólico
             rel = partes[1:]
-            if not (rel[0] == "resources" or rel == ["LICENSE"]):
-                continue
+            if not (rel == ["LICENSE"] or (rel[0] == "resources" and rel[-1].lower().endswith(_EXTENSIONES_ESQUEMAS))):
+                continue  # S-3: solo XSD/XSLT y la licencia
             total += info.file_size
             if total > max_bytes:
                 raise ErrorPublicador("El zip de esquemas descomprimido pasa del tamaño permitido")
@@ -336,7 +478,7 @@ def armar_esquemas(salida: Path, tmp: Path) -> tuple[Artefacto, dict]:
     carpeta.mkdir()
     extraer_esquemas(datos, carpeta)
     revisar_esquemas(carpeta)
-    zip_determinista(carpeta, salida / "resources-sat-xml.zip")
+    zip_determinista(carpeta, salida / "resources-sat-xml.zip", extensiones=set(_EXTENSIONES_ESQUEMAS) | {""})
     return Artefacto("resources-sat-xml.zip", "esquemas_zip", "resources-sat-xml"), {"esquemas_commit": sha}
 
 
@@ -365,14 +507,23 @@ def _salida_github(**valores) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--certificados", type=Path, required=True)
-    parser.add_argument("--salida", type=Path, required=True)
+    parser.add_argument("--certificados", type=Path)
+    parser.add_argument("--salida", type=Path)
     parser.add_argument("--previo-url", default=URL_MANIFIESTO_PREVIO)
     parser.add_argument("--llave-env", default="FIRMA_RECURSOS_ED25519")
+    parser.add_argument("--sin-firma", action="store_true", help="arma y revisa, pero no firma (S-3)")
+    parser.add_argument("--firmar", type=Path, metavar="CARPETA", help="solo firma un paquete ya armado (S-3)")
     args = parser.parse_args(argv)
 
-    llave = os.environ.get(args.llave_env, "")
-    _llave_privada(llave)  # falla antes de bajar nada si la llave no sirve
+    if args.firmar is not None:
+        firmar_paquete(args.firmar, os.environ.get(args.llave_env, ""))
+        print(f"Paquete firmado: {args.firmar / 'manifest.json.sig'}")
+        return 0
+    if args.certificados is None or args.salida is None:
+        parser.error("indique --certificados y --salida (o --firmar CARPETA)")
+    llave = "" if args.sin_firma else os.environ.get(args.llave_env, "")
+    if not args.sin_firma:
+        _llave_privada(llave)  # falla antes de bajar nada si la llave no sirve
     salida = args.salida
     if salida.exists():
         shutil.rmtree(salida)
@@ -391,13 +542,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             artefactos.append(art)
             fuentes.update(info)
     previo = _manifiesto_previo(args.previo_url)
-    m_path, _ = escribir_manifiesto(
-        salida, artefactos, version=version_siguiente(ahora, previo), fecha=ahora.date().isoformat(),
-        llave_privada_b64=llave, fuentes=fuentes,
-    )
+    revisar_caidas(fuentes, (previo or {}).get("fuentes"))  # S-3
+    datos_m = dict(version=version_siguiente(ahora, previo), fecha=ahora.date().isoformat(), fuentes=fuentes)
+    if args.sin_firma:
+        m_path = escribir_manifiesto_sin_firma(salida, artefactos, **datos_m)
+    else:
+        m_path, _ = escribir_manifiesto(salida, artefactos, llave_privada_b64=llave, **datos_m)
     nuevo = json.loads(m_path.read_text(encoding="utf-8"))
     cambios = hay_cambios(nuevo, previo)
     _salida_github(cambios=str(cambios).lower(), version=nuevo["version_monotonica"])
+    resumen = resumen_cambios(nuevo, previo)
+    ruta_resumen = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if ruta_resumen:
+        with open(ruta_resumen, "a", encoding="utf-8") as f:
+            f.write(resumen)
     print(json.dumps({"cambios": cambios, "version": nuevo["version_monotonica"], "fuentes": fuentes}, ensure_ascii=False))
     return 0
 

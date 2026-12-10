@@ -11,8 +11,14 @@ Cada domingo un proceso de GitHub Actions:
 3. Baja los **esquemas XSD y hojas XSLT** de
    [phpcfdi/resources-sat-xml](https://github.com/phpcfdi/resources-sat-xml).
 4. Toma los **certificados de timbrado** de la carpeta `certificados_sat` de este repositorio.
-5. Revisa cada pieza, escribe `manifest.json` con el SHA-256 de cada archivo, lo firma con
-   Ed25519 (`manifest.json.sig`) y publica una versión nueva solo si algo cambió.
+5. Revisa cada pieza (solo XSD/XSLT en los esquemas, sin hojas que lean otros archivos o la red,
+   sin caídas grandes de filas contra el paquete anterior) y escribe `manifest.json` con el SHA-256
+   de cada archivo, **sin firmar**. En el resumen del proceso queda qué cambió.
+6. Si algo cambió, el trabajo «firmar_y_publicar» espera en el entorno protegido `produccion` a que
+   Manuel revise el resumen y apruebe. Solo entonces firma con Ed25519 (`manifest.json.sig`) y publica.
+   El trabajo que baja de terceros nunca ve la llave (auditoría de seguridad S-3).
+
+Si una semana no se aprueba, no pasa nada grave: los equipos siguen con el paquete anterior.
 
 Cada lunes, el Actualizador instalado en la PC del usuario baja el manifiesto, comprueba la firma con
 la llave pública que trae incluida, descarga solo las piezas que cambiaron, las revisa otra vez y las

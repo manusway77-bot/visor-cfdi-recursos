@@ -1,24 +1,30 @@
 name: Publicar paquete de recursos del SAT
 
-# Cada semana arma el paquete (lista 69-B, catálogos, XSD/XSLT y certificados), lo revisa, lo firma
-# con Ed25519 y publica una versión nueva solo si algo cambió. Los Actualizadores instalados revisan
-# los lunes; este proceso corre el domingo.
+# Cada semana arma el paquete (lista 69-B, catálogos, XSD/XSLT y certificados) y lo revisa.
+# Auditoría de seguridad S-3: armar y firmar son trabajos separados.
+#   1. «armar» baja de terceros y NO ve la llave de firma. Deja el paquete y un resumen de cambios.
+#   2. «firmar_y_publicar» corre en el entorno protegido «produccion»: GitHub espera a que Manuel
+#      revise el resumen y apruebe; solo entonces firma con Ed25519 y publica.
+# Los Actualizadores instalados revisan los lunes; este proceso corre el domingo.
 on:
   schedule:
     - cron: "17 9 * * 0"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: publicar
   cancel-in-progress: false
 
 jobs:
-  publicar:
+  armar:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      cambios: ${{ steps.armar.outputs.cambios }}
+      version: ${{ steps.armar.outputs.version }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -31,27 +37,66 @@ jobs:
       - name: Instalar dependencias (con hashes)
         run: python -m pip install --require-hashes --no-deps -r requirements.txt
 
-      - name: Armar, revisar y firmar
+      - name: Armar y revisar (sin firmar)
         id: armar
         env:
-          FIRMA_RECURSOS_ED25519: ${{ secrets.FIRMA_RECURSOS_ED25519 }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/armar_paquete.py --certificados certificados_sat --salida salida
+        run: python scripts/armar_paquete.py --certificados certificados_sat --salida salida --sin-firma
+
+      - name: Guardar el paquete para el paso de firma
+        if: steps.armar.outputs.cambios == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paquete-sin-firma
+          path: salida/
+          if-no-files-found: error
+          retention-days: 7
+
+  firmar_y_publicar:
+    needs: armar
+    if: needs.armar.outputs.cambios == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Entorno con revisor obligatorio (Manuel). La llave FIRMA_RECURSOS_ED25519 vive como secreto de
+    # este entorno, así que solo este trabajo, ya aprobado, puede usarla.
+    environment: produccion
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias (con hashes)
+        run: python -m pip install --require-hashes --no-deps -r requirements.txt
+
+      - name: Recuperar el paquete revisado
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: paquete-sin-firma
+          path: salida
+
+      - name: Comprobar y firmar
+        env:
+          FIRMA_RECURSOS_ED25519: ${{ secrets.FIRMA_RECURSOS_ED25519 }}
+        run: python scripts/armar_paquete.py --firmar salida
 
       - name: Publicar versión nueva
-        if: steps.armar.outputs.cambios == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.armar.outputs.version }}
+          VERSION: ${{ needs.armar.outputs.version }}
         run: |
           gh release create "v${VERSION}" salida/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Recursos SAT ${VERSION}" \
-            --notes "Paquete generado automáticamente. Las fuentes y el SHA-256 de cada archivo están en manifest.json (firmado en manifest.json.sig)." \
+            --notes "Paquete revisado y aprobado. Las fuentes y el SHA-256 de cada archivo están en manifest.json (firmado en manifest.json.sig)." \
             --latest
 
       - name: Conservar solo las 8 versiones más recientes
-        if: steps.armar.outputs.cambios == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
