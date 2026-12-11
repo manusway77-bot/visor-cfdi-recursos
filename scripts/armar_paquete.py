@@ -56,6 +56,8 @@ _HOSTS_PERMITIDOS = (
     "api.github.com",
     "codeload.github.com",
     "wu1agsprosta001.blob.core.windows.net",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
 )
 _FECHA_ZIP = (1980, 1, 1, 0, 0, 0)
 _TABLAS_CRITICAS = ("cfdi_40_formas_pago", "cfdi_40_usos_cfdi", "cfdi_40_regimenes_fiscales", "ret_20_claves_retencion")
@@ -100,7 +102,14 @@ def validar_url(url: str) -> None:
     host = (partes.hostname or "").lower()
     if partes.scheme != "https":
         raise ErrorPublicador(f"Solo HTTPS: {url}")
-    if host in _HOSTS_PERMITIDOS or (host.endswith(".githubusercontent.com") and host.count(".") >= 2):
+    try:
+        puerto = partes.port
+    except ValueError as exc:
+        raise ErrorPublicador(f"Puerto inválido: {url}") from exc
+    # Revisión de Neon (R-25): igual que el Actualizador: hosts exactos, sin usuario ni puerto raro.
+    if partes.username is not None or partes.password is not None or puerto not in (None, 443):
+        raise ErrorPublicador(f"URL con usuario o puerto no permitido: {host}")
+    if host in _HOSTS_PERMITIDOS:
         return
     raise ErrorPublicador(f"Host no permitido: {host}")
 
@@ -310,6 +319,19 @@ def revisar_69b(ruta: Path, *, minimo_filas: int = 5000) -> int:
     return filas
 
 
+_RE_COMENTARIO_SQL = re.compile(r"/\*.*?\*/|--[^\n]*", re.DOTALL)
+
+
+def _es_objeto_sqlite_prohibido(tipo, sql, rootpage) -> bool:
+    """S-25 y revisión de Neon (R-22): solo tablas e índices normales. Una tabla virtual tiene rootpage 0 y su
+    SQL dice VIRTUAL (se quitan los comentarios antes de buscarlo)."""
+    if tipo not in ("table", "index"):
+        return True
+    if tipo == "table" and not rootpage:
+        return True
+    return bool(re.search(r"\bvirtual\b", _RE_COMENTARIO_SQL.sub(" ", str(sql or "")), re.IGNORECASE))
+
+
 def revisar_catalogos(ruta_db: Path) -> int:
     ruta_uri = Path(ruta_db).resolve().as_posix().replace("%", "%25").replace("#", "%23").replace("?", "%3F")
     con = sqlite3.connect(f"file:{ruta_uri}?mode=ro", uri=True)
@@ -317,11 +339,11 @@ def revisar_catalogos(ruta_db: Path) -> int:
         # S-25: sin confiar en el esquema; integrity_check completo; solo tablas e índices.
         for pragma in ("PRAGMA trusted_schema = OFF", "PRAGMA query_only = ON", "PRAGMA cell_size_check = ON"):
             con.execute(pragma)
+        for tipo, nombre, sql, raiz in con.execute("SELECT type, name, sql, rootpage FROM sqlite_master").fetchall():
+            if _es_objeto_sqlite_prohibido(tipo, sql, raiz):  # R-22: antes del integrity_check
+                raise ErrorPublicador(f"catalogs.db trae un objeto no permitido: {tipo} {nombre}")
         if str(con.execute("PRAGMA integrity_check").fetchone()[0]).lower() != "ok":
             raise ErrorPublicador("catalogs.db no pasa integrity_check")
-        for tipo, nombre, sql in con.execute("SELECT type, name, sql FROM sqlite_master").fetchall():
-            if tipo not in ("table", "index") or "virtual" in " ".join(str(sql or "").lower().split()[:3]):
-                raise ErrorPublicador(f"catalogs.db trae un objeto no permitido: {tipo} {nombre}")
         total = 0
         for t in _TABLAS_CRITICAS:
             try:
