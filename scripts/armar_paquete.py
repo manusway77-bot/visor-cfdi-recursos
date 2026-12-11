@@ -261,6 +261,8 @@ def firmar_paquete(salida: Path, llave_privada_b64: str) -> Path:
         raise ErrorPublicador("manifest.json con esquema inesperado")
     if _bytes_canonicos(manifiesto) != m_bytes:
         raise ErrorPublicador("manifest.json no está en forma canónica")
+    if not manifiesto.get("artefactos"):  # revisión de Neon (S-3): nunca se firma un paquete vacío
+        raise ErrorPublicador("manifest.json no trae artefactos; no hay nada que firmar")
     esperados = {"manifest.json", "manifest.json.sig"}
     for a in manifiesto.get("artefactos") or []:
         nombre = str(a.get("archivo") or "")
