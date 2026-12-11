@@ -580,12 +580,14 @@ def _manifiesto_previo(url: str, *, llaves: Optional[list] = None) -> Optional[d
         m_bytes = descargar(url, 256 * 1024)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
+            exc.close()  # R-68: la respuesta de error también es un archivo abierto
             return None  # todavía no hay nada publicado
         raise
     try:
         firma_txt = descargar(url + ".sig", 4096)
     except urllib.error.HTTPError as exc:
         # Revisión de Neon (R-6): hay manifiesto pero no su firma: no se usa como si no hubiera nada.
+        exc.close()  # R-68
         raise ErrorPublicador("El manifiesto publicado no trae su firma (manifest.json.sig)") from exc
     try:
         firma = base64.b64decode(firma_txt.strip(), validate=True)
