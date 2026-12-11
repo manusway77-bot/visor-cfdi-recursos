@@ -366,6 +366,13 @@ _RE_REFERENCIA = re.compile(
 )
 _RE_PELIGROSO_XSLT = re.compile(r"document\s*\(|<!DOCTYPE|<\s*[\w.-]*:?script\b", re.IGNORECASE)
 _RE_ENTIDAD_EXTERNA = re.compile(r"<!ENTITY[^>]*\b(?:SYSTEM|PUBLIC)\b", re.IGNORECASE)
+# Revisión de Neon (R-5): además del texto crudo, se revisa el XML ya interpretado (namespaces reales y
+# atributos con las entidades &#..; decodificadas): un prefijo inventado o «doc&#117;ment(» no pasan.
+_NS_XSL = "{http://www.w3.org/1999/XSL/Transform}"
+_NS_XSD = "{http://www.w3.org/2001/XMLSchema}"
+_RE_FUNCION_PELIGROSA = re.compile(r"\b(?:document|unparsed-text(?:-lines|-available)?|doc|doc-available|collection)"
+                                   r"\s*\(", re.IGNORECASE)
+_RE_DTD = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 
 
 def revisar_contenido_esquemas(carpeta: Path) -> None:
@@ -380,11 +387,31 @@ def revisar_contenido_esquemas(carpeta: Path) -> None:
             continue
         texto = archivo.read_bytes().decode("utf-8", errors="replace")
         rel = archivo.relative_to(raiz).as_posix()
-        if _RE_ENTIDAD_EXTERNA.search(texto):
-            raise ErrorPublicador(f"Entidad externa en {rel}")
+        if _RE_ENTIDAD_EXTERNA.search(texto) or _RE_DTD.search(texto):  # R-5: también en .xsd
+            raise ErrorPublicador(f"DOCTYPE o entidad en {rel}")
         if archivo.suffix.lower() != ".xsd" and _RE_PELIGROSO_XSLT.search(texto):
             raise ErrorPublicador(f"Hoja XSLT con document(), DOCTYPE o script: {rel}")
-        for _, ref in _RE_REFERENCIA.findall(texto):
+        refs = [r for _, r in _RE_REFERENCIA.findall(texto)]
+        try:
+            import xml.etree.ElementTree as ET
+
+            arbol = ET.fromstring(archivo.read_bytes())
+        except ET.ParseError as exc:
+            raise ErrorPublicador(f"{rel} no es XML válido") from exc
+        for el in arbol.iter():
+            etiqueta = el.tag if isinstance(el.tag, str) else ""
+            local = etiqueta.rsplit("}", 1)[-1]
+            if local.lower() == "script":
+                raise ErrorPublicador(f"{rel} trae un elemento script")
+            if etiqueta.startswith((_NS_XSL, _NS_XSD)) and local in ("include", "import", "redefine", "override"):
+                ref = el.get("href") or el.get("schemaLocation")
+                if ref:
+                    refs.append(ref)
+            if archivo.suffix.lower() != ".xsd":
+                for valor in el.attrib.values():
+                    if _RE_FUNCION_PELIGROSA.search(valor):
+                        raise ErrorPublicador(f"Hoja XSLT que lee otros archivos (document()/doc()): {rel}")
+        for ref in refs:
             ref = ref.strip()
             if ref.lower().startswith(("http://", "https://")):
                 host = urllib.parse.urlsplit(ref).hostname or ""
@@ -529,11 +556,15 @@ def _manifiesto_previo(url: str, *, llaves: Optional[list] = None) -> Optional[d
 
     try:
         m_bytes = descargar(url, 256 * 1024)
-        firma_txt = descargar(url + ".sig", 4096)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            return None
+            return None  # todavía no hay nada publicado
         raise
+    try:
+        firma_txt = descargar(url + ".sig", 4096)
+    except urllib.error.HTTPError as exc:
+        # Revisión de Neon (R-6): hay manifiesto pero no su firma: no se usa como si no hubiera nada.
+        raise ErrorPublicador("El manifiesto publicado no trae su firma (manifest.json.sig)") from exc
     try:
         firma = base64.b64decode(firma_txt.strip(), validate=True)
     except ValueError as exc:
