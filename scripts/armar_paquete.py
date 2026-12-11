@@ -125,9 +125,13 @@ def descargar(url: str, max_bytes: int, *, cabeceras: Optional[dict] = None) -> 
     opener = urllib.request.build_opener(_Redireccion())
     req = urllib.request.Request(url, headers={"User-Agent": "visor-cfdi-publicador/1.0", **(cabeceras or {})})
     with opener.open(req, timeout=300) as resp:
+        anunciado = (getattr(resp, "headers", None) or {}).get("Content-Length")
         datos = resp.read(max_bytes + 1)
     if len(datos) > max_bytes:
         raise ErrorPublicador(f"{url} pasa de {max_bytes} bytes")
+    if anunciado is not None and str(anunciado).strip().isdigit() and int(anunciado) != len(datos):
+        # Revisión de Neon (S-73): una lista 69-B truncada se firmaría como si estuviera completa.
+        raise ErrorPublicador(f"{url} llegó incompleto ({len(datos)} de {anunciado} bytes)")
     return datos
 
 
