@@ -37,6 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -534,12 +535,18 @@ def extraer_esquemas(datos: bytes, carpeta: Path, *, max_bytes: int = 300 * MB,
             dst.parent.mkdir(parents=True, exist_ok=True)
             # S-76: lectura por bloques; se corta en cuanto pasa de lo anunciado (sin cargar todo en memoria).
             leidos = 0
-            with zf.open(info) as src, open(dst, "wb") as out:
-                while bloque := src.read(MB):
-                    leidos += len(bloque)
-                    if leidos > info.file_size:
-                        raise ErrorPublicador(f"Tamaño inesperado en {info.filename}")
-                    out.write(bloque)
+            try:
+                with zf.open(info) as src, open(dst, "wb") as out:
+                    while bloque := src.read(MB):
+                        leidos += len(bloque)
+                        if leidos > info.file_size:
+                            raise ErrorPublicador(f"Tamaño inesperado en {info.filename}")
+                        out.write(bloque)
+            except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+                # Revisión de Neon (T-112): tamaño anunciado falso o datos dañados: error claro, sin seguir.
+                dst.unlink(missing_ok=True)
+                raise ErrorPublicador(f"Entrada dañada o con tamaño falso en el zip de esquemas: "
+                                      f"{info.filename}") from exc
             if leidos != info.file_size:
                 raise ErrorPublicador(f"Tamaño inesperado en {info.filename}")
 
